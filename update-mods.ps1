@@ -1,6 +1,6 @@
 # Puts the newest shared mods from GitHub into a CurseForge profile.
 # The two most recent old versions of each mod are kept in "old-mods" inside the profile. Other mods are not touched.
-param([string]$Repo = 'githuberbro/MinecraftModsShared1', [string]$ProfileFolder, [string]$Api = 'https://api.github.com', [string]$Raw = 'https://raw.githubusercontent.com')
+param([string]$Repo = 'githuberbro/MinecraftModsShared1', [string]$ProfileFolder, [string]$Site = 'https://github.com')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -17,12 +17,16 @@ function Get-ModId([string]$Jar) {
 	} catch { return $null } finally { $zip.Dispose() }
 }
 
-# The checksum GitHub lists for a file.
-function Get-BlobHash([string]$File) {
-	$bytes = [IO.File]::ReadAllBytes($File)
-	$head = [Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
-	$sha = [Security.Cryptography.SHA1]::Create()
-	try { return (-join ($sha.ComputeHash([byte[]]($head + $bytes)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+# Some networks drop a connection now and then, so try a few times.
+function Invoke-WithRetry([scriptblock]$Action) {
+	for ($try = 1; ; $try++) {
+		try { return (& $Action) } catch {
+			$code = 0
+			if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+			if ($try -ge 8 -or ($code -ge 400 -and $code -lt 500)) { throw }
+			Start-Sleep -Milliseconds (250 * $try)
+		}
+	}
 }
 
 function Select-Profile {
@@ -50,31 +54,29 @@ try {
 	$mods = Join-Path $ProfileFolder 'mods'
 	[void](New-Item -ItemType Directory -Force -Path $mods)
 
-	$tree = Invoke-RestMethod -UseBasicParsing -Uri "$Api/repos/$Repo/git/trees/main?recursive=1"
-	$shared = @($tree.tree | Where-Object { $_.type -eq 'blob' -and $_.path -match '^mods/[^/]+/[^/\\:]+\.jar$' })
-	if (-not $shared) { throw 'No mods were found in the shared folder.' }
-
 	# Download and check everything before changing anything.
 	$temp = Join-Path ([IO.Path]::GetTempPath()) ('shared-mods-' + [guid]::NewGuid())
 	[void](New-Item -ItemType Directory -Path $temp)
+	$zip = Join-Path $temp 'shared.zip'
+	Write-Host 'Downloading...'
+	Invoke-WithRetry { Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri "$Site/$Repo/archive/refs/heads/main.zip" -OutFile $zip }
+	$out = Join-Path $temp 'x'
+	try { [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out) } catch { throw 'The download was damaged. Try again.' }
+	$shared = @(Get-ChildItem -Path (Join-Path $out '*\mods\*\*.jar') -File)
+	if (-not $shared) { throw 'No mods were found in the shared folder.' }
 	$new = @{}
-	foreach ($item in $shared) {
-		$name = Split-Path $item.path -Leaf
-		$file = Join-Path $temp $name
-		$url = ($item.path -split '/' | ForEach-Object { [uri]::EscapeDataString($_) }) -join '/'
-		Invoke-WebRequest -UseBasicParsing -Uri "$Raw/$Repo/main/$url" -OutFile $file
-		if ((Get-BlobHash $file) -ne $item.sha) { throw "$name did not download correctly. Try again in five minutes." }
-		$id = Get-ModId $file
-		if (-not $id) { throw "$name is not a Fabric mod." }
+	foreach ($jar in $shared) {
+		$id = Get-ModId $jar.FullName
+		if (-not $id) { throw "$($jar.Name) is damaged or not a Fabric mod." }
 		if ($new.ContainsKey($id)) { throw "The shared folder has two versions of '$id'. Remove the old one there." }
-		$new[$id] = @{ File = $file; Name = $name; Sha = $item.sha }
+		$new[$id] = @{ File = $jar.FullName; Name = $jar.Name; Hash = (Get-FileHash -LiteralPath $jar.FullName).Hash }
 	}
 
 	$installed = @(Get-ChildItem -LiteralPath $mods -File -Filter '*.jar' | ForEach-Object { [pscustomobject]@{ Id = (Get-ModId $_.FullName); File = $_ } })
 	foreach ($id in $new.Keys) {
 		$mod = $new[$id]
 		$old = @($installed | Where-Object { $_.Id -eq $id })
-		if ($old.Count -eq 1 -and (Get-BlobHash $old[0].File.FullName) -eq $mod.Sha) { Write-Host "  $($mod.Name): already up to date"; continue }
+		if ($old.Count -eq 1 -and (Get-FileHash -LiteralPath $old[0].File.FullName).Hash -eq $mod.Hash) { Write-Host "  $($mod.Name): already up to date"; continue }
 		$store = Join-Path (Join-Path $ProfileFolder 'old-mods') ($id -replace '[^A-Za-z0-9_-]', '_')
 		[void](New-Item -ItemType Directory -Force -Path $store)
 		$moved = @()
